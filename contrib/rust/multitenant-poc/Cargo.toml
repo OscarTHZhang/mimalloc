@@ -1,0 +1,19 @@
+[package]
+name = "mimalloc-multitenant-poc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+description = "Proof of concept: per-tenant memory accounting and caps on top of mimalloc heaps"
+
+[features]
+default = ["no_thp"]
+# Transparent huge pages make every heap cost megabytes of RSS (see README), so they are off by default.
+# Build with `--no-default-features` to compare.
+no_thp = ["mimalloc/no_thp"]
+# Build mimalloc with its internal assertions, to validate the PoC (slow).
+mimalloc_debug = ["mimalloc/debug"]
+
+[dependencies]
+mimalloc = { path = ".." }
