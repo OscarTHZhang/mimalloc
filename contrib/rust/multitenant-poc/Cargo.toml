@@ -7,6 +7,10 @@ license = "MIT"
 publish = false
 description = "Proof of concept: per-tenant memory accounting and caps on top of mimalloc heaps"
 
+[lib]
+# Only the criterion benchmarks in `benches/` are benchmarks.
+bench = false
+
 [features]
 default = ["no_thp"]
 # Transparent huge pages make every heap cost megabytes of RSS (see README), so they are off by default.
@@ -17,3 +21,16 @@ mimalloc_debug = ["mimalloc/debug"]
 
 [dependencies]
 mimalloc = { path = ".." }
+
+[dev-dependencies]
+# Benchmarks only. Default features (plots, rayon) are off to keep the build small.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+# Each benchmark needs its own binary because each sets a different `#[global_allocator]`.
+[[bench]]
+name = "global_mimalloc"
+harness = false
+
+[[bench]]
+name = "tenant_alloc"
+harness = false

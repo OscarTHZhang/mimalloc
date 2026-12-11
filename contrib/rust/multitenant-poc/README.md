@@ -54,6 +54,11 @@ Main pieces:
 
 ## Usage
 
+[`examples/storage_node.rs`](examples/storage_node.rs) is a complete, commented example: a toy
+storage node where two handler threads serve overlapping tenants, hand buffers to a flusher thread,
+hit a tenant's cap, and remove a tenant. Run it with
+`cargo run --release -p mimalloc-multitenant-poc --example storage_node`. The short version:
+
 ```rust
 use mimalloc_multitenant_poc::*;
 
@@ -85,6 +90,8 @@ From `contrib/rust` (`source ~/.cargo/env` first):
 ```sh
 cargo test -p mimalloc-multitenant-poc                              # tests T1-T5, T8
 cargo test -p mimalloc-multitenant-poc --features mimalloc_debug    # with mimalloc's internal checks
+cargo run --release -p mimalloc-multitenant-poc --example storage_node        # usage example
+cargo bench -p mimalloc-multitenant-poc                                       # T9: vs plain mimalloc
 cargo run --release -p mimalloc-multitenant-poc --example throughput          # T7
 cargo run --release -p mimalloc-multitenant-poc --example scale -- 1000 32 64 # T6: tenants threads pool-GiB (0 = no pool)
 ```
@@ -99,10 +106,50 @@ The `no_thp` feature (on by default) turns off transparent huge pages. To compar
 | T4 | `tests/explicit.rs`, `tests/scope.rs` | Pool fills, spills, then is reused after frees; `Fail` policy |
 | T5 | `tests/stress.rs` | 16 threads, 64 tenants, random allocate, grow, shrink, hand off to another thread, free. Caps are never exceeded and every counter is 0 at the end |
 | T8 | `tests/explicit.rs`, `tests/heap_limit.rs` | Removal rules; about 64,500 heaps can be created, and the next one fails with a clean error |
+| T9 | `benches/global_mimalloc.rs`, `benches/tenant_alloc.rs` | Criterion benchmarks: the same workload with plain mimalloc as the global allocator, and with each PoC way of allocating |
 
 ## Results
 
 Machine: 32 cores, 62 GiB RAM, rustc 1.100.1, release build, THP off unless noted.
+
+### Compared with plain mimalloc as the global allocator (T9, `cargo bench`)
+
+A program has one `#[global_allocator]`, so the baseline (`MiMalloc` as the global allocator, plain
+`Vec`) and the PoC (`RoutingAllocator`) are separate benchmark binaries running the same workload.
+Each thread keeps 64 buffers of a fixed size alive and keeps replacing the oldest one. Each number
+is one allocation plus one free.
+
+Single thread, nanoseconds per alloc+free (lower is better):
+
+| Way | 64 B | 1 KiB | 4 KiB | 64 KiB | 1 MiB |
+|---|---:|---:|---:|---:|---:|
+| **global `MiMalloc` (baseline)** | **10.0** | **11.5** | **20.8** | **80.4** | **739** |
+| a mimalloc heap (`&Heap`), no accounting | 10.0 | 12.4 | 21.8 | 80.4 | 751 |
+| `&TenantAlloc` | 32.7 | 35.4 | 45.0 | 108 | 796 |
+| `&TenantAlloc`, heap in a shared pool | 34.3 | 36.7 | 47.1 | 110 | 799 |
+| `tenant.scope(..)` + plain `Vec` | 35.5 | 39.1 | 48.5 | 111 | 801 |
+| plain `Vec`, no scope, through `RoutingAllocator` | 10.5 | 12.8 | 22.8 | 81.8 | 750 |
+
+32 threads, million alloc+free per second over all threads (higher is better):
+
+| Way | 4 KiB | 64 KiB |
+|---|---:|---:|
+| **global `MiMalloc` (baseline)** | **741** | **9.5** |
+| a mimalloc heap per thread | 676 | 100 |
+| one mimalloc heap shared by all threads | 696 | 9.6 |
+| `&TenantAlloc`, a tenant per thread | 354 | 91 |
+| `&TenantAlloc`, one tenant shared by all threads | 367 | 9.6 |
+| `tenant.scope(..)`, a tenant per thread | 334 | 86 |
+| `tenant.scope(..)`, one tenant shared by all threads | 329 | 9.5 |
+| plain `Vec`, no scope, through `RoutingAllocator` | 643 | 9.7 |
+
+- **A mimalloc heap is as fast as mimalloc as the global allocator.** Per-tenant heaps cost nothing
+  by themselves.
+- **Accounting adds a fixed ~23-25 ns per alloc+free**, whatever the size: about 3x for 64-byte
+  blocks, about 2x for 4 KiB, 35% for 64 KiB, and 6-8% for 1 MiB. A pool adds ~1-2 ns.
+- Code that allocates outside any tenant pays 1-2 ns (5-15%) once `RoutingAllocator` is installed.
+- 64 KiB blocks with 32 threads on **one** heap (including plain global mimalloc) run at ~3.3 us
+  per alloc+free, 10x slower than with a heap per thread. See finding 11.
 
 ### Throughput (T7): million alloc+free pairs per second, 16-1024 byte blocks
 
@@ -121,8 +168,8 @@ Machine: 32 cores, 62 GiB RAM, rustc 1.100.1, release build, THP off unless note
   Before it, a shared tenant capped out at ~9 M/s.
 - **Don't clone `TenantAlloc` for every buffer.** All threads then fight over one `Arc` counter.
   Use `&TenantAlloc` (`Vec<u8, &TenantAlloc>`), or clone once per long-lived structure.
-- With `RoutingAllocator` installed, allocations that don't belong to any tenant pay ~25% (the
-  free has to look up the owner).
+- With `RoutingAllocator` installed, allocations that don't belong to any tenant pay up to ~25% in
+  this random-size mix (the free has to look up the owner), 5-15% in the T9 benchmarks.
 
 ### Scale (T6): every one of 32 threads touches every tenant (`examples/scale.rs`)
 
@@ -169,13 +216,22 @@ With THP allowed (1000 tenants, no pool), RSS for the same 571 MiB of live data 
    don't have this problem.
 10. `peak_bytes` is only checked when a thread draws a new chunk, so it can be off by up to
     ~64 KiB per thread.
+11. **64 KiB blocks on one heap shared by many threads are slow in mimalloc v3.** With 32 threads,
+    plain global mimalloc does ~9.5 M alloc+free per second for 64 KiB blocks, against ~100 M with a
+    heap per thread. A profile shows ~80% of the time in mimalloc's abandoned-page handling
+    (`_mi_arenas_page_abandon`, `_mi_arenas_page_try_find_abandoned`): threads keep giving pages
+    to the shared arena and searching it for pages to take back. Turning off purging or raising
+    `MIMALLOC_PAGE_FULL_RETAIN` (small pages only) doesn't help. Per-tenant heaps avoid it as long as
+    a tenant isn't hammered by many threads at once. Worth raising with mimalloc upstream.
 
 ## Conclusion
 
 Per-tenant memory with tracking and caps is **feasible for 1000-4000 tenants per node** using
 mimalloc heaps and the stable `Allocator` trait, with no changes to mimalloc or the wrappers.
 
-- Cost: ~25 ns per alloc+free, ~12-19 KiB per idle tenant, ~23-27 KiB per active (thread, tenant) pair.
+- Cost: a mimalloc heap per tenant is as fast as plain mimalloc; the accounting adds ~25 ns per
+  alloc+free (6-8% for 1 MiB buffers, 2x for 4 KiB). Memory: ~12-19 KiB per idle tenant, ~23-27 KiB
+  per active (thread, tenant) pair.
 - Cross-thread handoff, mixed tenants per thread, and grow or shrink from any thread are all
   accounted to the right tenant.
 - Rules: turn THP off; use borrowed `&TenantAlloc` with `try_*` APIs for hard-capped buffers; use

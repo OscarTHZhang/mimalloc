@@ -66,6 +66,7 @@ helper (built on `Allocator::allocate` + `Box::from_raw_in`).
 | T6 | Scale benchmark (NFR1). |
 | T7 | Throughput benchmark (NFR2). |
 | T8 | Tenant removal rules (FR9), and behaviour at the registry and mimalloc heap-count limits (~64,500 live heaps per process). |
+| T9 | Allocator benchmarks against plain mimalloc as the global allocator: the same workload, single-thread at 64 B-1 MiB and on every core, for a raw heap, explicit handles, scopes, and non-tenant code. |
 
 ## 6. Out of scope
 
@@ -88,5 +89,6 @@ helper (built on `Allocator::allocate` + `Box::from_raw_in`).
 ## 8. Deliverables
 
 - PoC crate `contrib/rust/multitenant-poc` (workspace member, `publish = false`): library code, tests
-  T1-T5 and T8, benchmarks T6-T7 as examples.
+  T1-T5 and T8, benchmarks T6-T7 as examples, criterion benchmarks T9 in `benches/`, and a usage
+  example (`examples/storage_node.rs`).
 - A README with how to run, the measured results, and a feasibility conclusion.
